@@ -1,0 +1,11 @@
+[Bb]in/
+[Oo]bj/
+.vs/
+*.user
+*.suo
+settings.json
+.env
+*.srt
+*.mp4
+*.mov
+*.zip
