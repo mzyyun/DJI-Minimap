@@ -9,7 +9,7 @@ internal sealed class AmapRequestGate
     private readonly SemaphoreSlim gate = new(1, 1);
     private long? lastStart;
 
-    public async Task<byte[]> Run(Func<CancellationToken, Task<byte[]>> send, CancellationToken ct, Action? retrying = null)
+    public async Task<T> Run<T>(Func<CancellationToken, Task<T>> send, CancellationToken ct, Action? retrying = null)
     {
         await gate.WaitAsync(ct).ConfigureAwait(false);
         try

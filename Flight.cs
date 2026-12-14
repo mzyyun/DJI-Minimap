@@ -3,12 +3,13 @@ using System.Text.RegularExpressions;
 
 namespace DjiMinimap;
 
-internal record Sample(double Time, double Lon, double Lat);
+internal record Sample(double Time, double Lon, double Lat, double? RelativeAltitude = null);
 internal record Flight(Sample[] Samples, double Duration, double? EstimatedFps = null, int? FrameCount = null)
 {
     private static readonly Regex Timing = new(
         @"(?m)^\s*(\d{1,3}:\d{2}:\d{2}[,.]\d{1,3})\s*-->\s*(\d{1,3}:\d{2}:\d{2}[,.]\d{1,3})[^\r\n]*");
     private static readonly Regex Latitude = Coordinate("latitude|lat");
+    private static readonly Regex RelativeAltitude = Coordinate("rel_alt|relative_altitude");
     private static readonly Regex Longitude = Coordinate("longitude|lon|lng");
     private static readonly Regex FrameNumber = new(@"\bFrameCnt\s*:\s*(\d+)", RegexOptions.IgnoreCase);
 
@@ -40,7 +41,7 @@ internal record Flight(Sample[] Samples, double Duration, double? EstimatedFps =
             if (TryCoordinate(Latitude, body, 90, out double lat) &&
                 TryCoordinate(Longitude, body, 180, out double lon) &&
                 (lat != 0 || lon != 0))
-                points[time] = new(time, lon, lat);
+                points[time] = new(time, lon, lat, TryCoordinate(RelativeAltitude, body, 100000, out double altitude) ? altitude : null);
         }
 
         if (points.Count < 2 || duration <= 0)
@@ -96,7 +97,9 @@ internal record Flight(Sample[] Samples, double Duration, double? EstimatedFps =
         double longitude = a.Lon + fraction * delta;
         if (longitude > 180) longitude -= 360;
         if (longitude < -180) longitude += 360;
-        return new(time, longitude, a.Lat + fraction * (b.Lat - a.Lat));
+        double? altitude = a.RelativeAltitude is double first && b.RelativeAltitude is double last
+            ? first + fraction * (last - first) : null;
+        return new(time, longitude, a.Lat + fraction * (b.Lat - a.Lat), altitude);
     }
 
     public static Flight Demo()

@@ -19,18 +19,30 @@ internal sealed class Renderer : IDisposable
     private static readonly PointF CanvasCenter = new(Size / 2f, Size / 2f);
     private readonly FollowTrack? followTrack;
     private readonly MapStyle style;
+    private readonly MapSource mapSource;
+    private readonly string extraAttribution;
+    private AttributionLayer? attribution;
+    internal RectangleF MapBounds => style.Bounds;
     public MapPatch? FollowMap { private get; set; }
     private readonly OsmLiveTiles? liveTiles;
+    private readonly MapPatch? wideMap;
     private int drawn;
     private int pathAnchor;
     private readonly float[] headings;
+    private readonly CameraOverlay? overlay;
+    private readonly double pixelsPerMeter;
 
-    public Renderer(Flight flight, MapResult map, int resolution, PointF adjustment, MotionSettings motion, FollowCamera camera, MapStyle style, bool constrained, float panDeadZone)
+    public Renderer(Flight flight, MapResult map, int resolution, PointF adjustment, MotionSettings motion, FollowCamera camera, MapStyle style, bool constrained, float panDeadZone, CameraOverlay? overlay = null)
     {
+        this.overlay = overlay;
+        pixelsPerMeter = map.View.PixelsPerMeter;
         following = map.View.Following;
         this.camera = following ? camera : default;
         this.style = style;
+        mapSource = map.Source;
+        extraAttribution = map.ExtraAttribution;
         FollowMap = map.FollowMap;
+        wideMap = map.WideMap;
         liveTiles = map.LiveTiles;
         var bounds = style.Bounds;
         if (style.Shape == MapShape.Circle) mask.AddEllipse(bounds);
@@ -104,38 +116,18 @@ internal sealed class Renderer : IDisposable
             PointF[] northArrow = [new(256, y), new(251, y + 8), new(261, y + 8)];
             graphics.FillPolygon(white, northArrow);
         }
-        if (map.Source != MapSource.Grid)
-        {
-            string credit = map.Source == MapSource.Osm ? "© OpenStreetMap contributors" : "© 高德地图";
-            using var font = new Font("Microsoft YaHei UI", 11, FontStyle.Regular, GraphicsUnit.Pixel);
-            using var fill = new SolidBrush(Color.FromArgb(225, Night));
-            float width = graphics.MeasureString(credit, font).Width + 14;
-            using var white = new SolidBrush(Color.FromArgb(230, 224, 251, 250));
-            using var center = new StringFormat { Alignment = StringAlignment.Center };
-            if (string.IsNullOrWhiteSpace(map.ExtraAttribution))
-            {
-                graphics.FillRectangle(fill, (Size - width) / 2, bounds.Bottom - 36, width, 19);
-                graphics.DrawString(credit, font, white, new PointF(256, bounds.Bottom - 35), center);
-            }
-            else
-            {
-                using var extra = new Font("Microsoft YaHei UI", 9, FontStyle.Regular, GraphicsUnit.Pixel);
-                width = Math.Min(205, Math.Max(width, graphics.MeasureString(map.ExtraAttribution, extra).Width + 12));
-                var creditBounds = new RectangleF((Size - width) / 2, bounds.Bottom - 42, width, 30);
-                var state = graphics.Save();
-                graphics.SetClip(mask, CombineMode.Intersect);
-                graphics.FillRectangle(fill, creditBounds);
-                graphics.DrawString(credit, font, white, new PointF(256, creditBounds.Top + 1), center);
-                center.Trimming = StringTrimming.EllipsisCharacter;
-                center.FormatFlags = StringFormatFlags.NoWrap;
-                graphics.DrawString(map.ExtraAttribution, extra, white,
-                    new RectangleF(creditBounds.Left + 3, creditBounds.Top + 15, width - 6, 14), center);
-                graphics.Restore(state);
-            }
-        }
+        SetCredit(style.Attribution);
     }
 
-    public void Draw(Graphics g, double time, bool fullRoute = false)
+    internal void SetCredit(AttributionStyle options, MapSource? sampleSource = null, string? extra = null)
+    {
+        var next = mapSource == MapSource.Grid && sampleSource is null ? null :
+            new AttributionLayer(mapSource, extra ?? extraAttribution, style, camera.HeadingUp, background.Width, options, sampleSource);
+        attribution?.Dispose();
+        attribution = next;
+    }
+
+    public void Draw(Graphics g, Bitmap frame, double time, bool fullRoute = false)
     {
         if (!following) g.DrawImageUnscaled(background, 0, 0);
         var state = g.Save();
@@ -161,6 +153,18 @@ internal sealed class Renderer : IDisposable
         {
             DrawFollowingMap(g, marker, pose);
             ApplyCamera(g, marker, pose);
+        }
+        var logFrame = overlay?.Log.At(time + overlay.Offset);
+        var (overlayMarker, overlayCourse) = (marker, cameraHeading);
+        if (fullRoute && overlay is { Visible: true })
+        {
+            var current = Locate(time, false);
+            (overlayMarker, overlayCourse) = (current.Marker, current.Heading);
+        }
+        float aircraftHeading = (float)(logFrame?.AircraftYaw ?? overlayCourse);
+        DrawCameraOverlay(g, logFrame, overlayMarker, aircraftHeading, pose);
+        if (following)
+        {
             if (entireRoute.PointCount > 0)
             {
                 using var outline = MakePen(Color.FromArgb(200, 12, 22, 29), 8);
@@ -182,7 +186,8 @@ internal sealed class Renderer : IDisposable
         if (!fullRoute)
         {
             g.TranslateTransform(marker.X, marker.Y);
-            g.RotateTransform(cameraHeading);
+            g.RotateTransform(aircraftHeading);
+            if (following && pose.Scale != 1) g.ScaleTransform(1 / pose.Scale, 1 / pose.Scale);
             PointF[] arrow = [new(0, -13), new(9, 9), new(0, 5), new(-9, 9)];
             using var brush = new SolidBrush(Mint);
             using var border = MakePen(Night, 3);
@@ -195,6 +200,7 @@ internal sealed class Renderer : IDisposable
             g.DrawImageUnscaled(background, 0, 0);
             if (style.ShowNorth && camera.HeadingUp) DrawNorth(g, pose.Rotation);
         }
+        attribution?.Draw(g, frame);
         if (style.BorderWidth > 0)
         {
             var frameState = g.Save();
@@ -202,6 +208,43 @@ internal sealed class Renderer : IDisposable
             using var border = new Pen(style.BorderColor, style.BorderWidth) { LineJoin = LineJoin.Round };
             g.DrawPath(border, mask);
             g.Restore(frameState);
+        }
+    }
+
+    private void DrawCameraOverlay(Graphics g, CameraFrame? sample, PointF origin, float aircraftHeading, FollowPose pose)
+    {
+        if (overlay is not { Visible: true } settings || sample is not { } frame ||
+            settings.ResolveYaw(frame, aircraftHeading) is not double yaw)
+            return;
+        using var fill = new SolidBrush(Color.FromArgb(54, 255, 202, 104));
+        using var outline = MakePen(Color.FromArgb(170, 255, 202, 104), 1.4f);
+        if (settings.Ground)
+        {
+            // Intersect the ground frustum with the viewport. The map mask then clips
+            // the rotated rectangle or circle, including coverage that reaches the horizon.
+            var visible = following ? VisibleBounds(pose) : style.Bounds;
+            visible.Inflate(2, 2);
+            var groundBounds = new RectangleF((float)((visible.Left - origin.X) / pixelsPerMeter),
+                (float)((visible.Top - origin.Y) / pixelsPerMeter),
+                (float)(visible.Width / pixelsPerMeter), (float)(visible.Height / pixelsPerMeter));
+            var footprint = CameraOverlay.Footprint(frame, yaw, settings.Horizontal, settings.Vertical, groundBounds);
+            if (footprint is null) return;
+            for (int i = 0; i < footprint.Length; i++)
+                footprint[i] = new(origin.X + (float)(footprint[i].X * pixelsPerMeter),
+                    origin.Y + (float)(footprint[i].Y * pixelsPerMeter));
+            g.FillPolygon(fill, footprint);
+            g.DrawPolygon(outline, footprint);
+        }
+        else
+        {
+            float radius = (float)Math.Clamp(settings.SectorRange * pixelsPerMeter, 1, 1024);
+            var bounds = new RectangleF(origin.X - radius, origin.Y - radius, 2 * radius, 2 * radius);
+            float sweep = (float)settings.Horizontal;
+            float start = (float)Math.IEEERemainder(yaw, 360) - 90 - sweep / 2;
+            using var wedge = new GraphicsPath();
+            wedge.AddPie(bounds.X, bounds.Y, bounds.Width, bounds.Height, start, sweep);
+            g.FillPath(fill, wedge);
+            g.DrawPath(outline, wedge);
         }
     }
 
@@ -268,7 +311,7 @@ internal sealed class Renderer : IDisposable
         RectangleF visible = VisibleBounds(pose);
         var screen = g.Save();
         ApplyCamera(g, aircraft, pose);
-        var raster = liveTiles?.Frame(visible) ?? FollowMap;
+        var raster = (pose.Wide ? wideMap : null) ?? liveTiles?.Frame(visible) ?? FollowMap;
         if (raster is { } map)
         {
             var shown = RectangleF.Intersect(visible, map.Bounds);
@@ -315,6 +358,9 @@ internal sealed class Renderer : IDisposable
             float height = bounds.Width * sine + bounds.Height * cosine;
             visible = new(mapCenter.X - width / 2, mapCenter.Y - height / 2, width, height);
         }
+        if (pose.Scale != 1)
+            visible = new(mapCenter.X - visible.Width / (2 * pose.Scale), mapCenter.Y - visible.Height / (2 * pose.Scale),
+                visible.Width / pose.Scale, visible.Height / pose.Scale);
         return visible;
     }
 
@@ -322,6 +368,7 @@ internal sealed class Renderer : IDisposable
     {
         g.TranslateTransform(pose.Anchor.X, pose.Anchor.Y);
         if (pose.Rotation != 0) g.RotateTransform(pose.Rotation);
+        if (pose.Scale != 1) g.ScaleTransform(pose.Scale, pose.Scale);
         g.TranslateTransform(-aircraft.X, -aircraft.Y);
     }
 
@@ -329,7 +376,9 @@ internal sealed class Renderer : IDisposable
     {
         var state = g.Save();
         Prepare(g, background.Width);
-        PointF offset = FollowCamera.Direction(rotation, style.ShortRadius - 45);
+        float orbit = style.ShortRadius - 45;
+        if (attribution != null) orbit = AttributionStyle.NorthRadius(orbit, attribution.Bounds);
+        PointF offset = FollowCamera.Direction(rotation, orbit);
         float x = Size / 2f + offset.X, y = Size / 2f + offset.Y;
         using var fill = new SolidBrush(Color.FromArgb(220, Night));
         using var ink = new SolidBrush(Color.FromArgb(235, 224, 251, 250));
@@ -362,6 +411,7 @@ internal sealed class Renderer : IDisposable
 
     public void Dispose()
     {
+        attribution?.Dispose();
         background.Dispose();
         completed.Dispose();
         entireRoute.Dispose();

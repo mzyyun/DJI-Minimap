@@ -17,10 +17,19 @@ internal sealed class FollowTrack
     public static readonly float MaximumPanLag = MaximumAxisLag * MathF.Sqrt(2);
     private readonly float[] headings;
     private readonly PointF[] centers;
+    private readonly bool constrained;
+    private readonly float[]? scales;
+    private readonly bool[]? wide;
+    internal const float MinimumAltitudeScale = .5f;
+    internal const float MaximumAltitudeScale = 2f;
+
+    internal static float AltitudeScale(double? altitude) =>
+        (float)(100 / Math.Clamp(altitude ?? 100, 50, 200));
 
     public FollowTrack(PointF[] path, Sample[] samples, double pixelsPerMeter, FollowCamera camera,
         MapStyle style, PointF screenCenter, bool constrained, float panDeadZone = DefaultPanDeadZone)
     {
+        this.constrained = constrained;
         var curve = new FollowCurve(path, pixelsPerMeter);
         headings = new float[path.Length];
         centers = new PointF[path.Length];
@@ -59,11 +68,28 @@ internal sealed class FollowTrack
             headings[i] = heading;
         }
 
+        if (camera.AltitudeZoom)
+        {
+            scales = new float[path.Length];
+            wide = new bool[path.Length];
+            scales[0] = AltitudeScale(samples[0].RelativeAltitude);
+            wide[0] = scales[0] < .72f;
+            for (int i = 1; i < path.Length; i++)
+            {
+                float next = AltitudeScale(samples[i].RelativeAltitude);
+                float previous = scales[i - 1];
+                double dt = samples[i].Time - samples[i - 1].Time;
+                scales[i] = Math.Abs(next - previous) <= .015f ? previous :
+                    previous + (next - previous) * (float)(1 - Math.Exp(-dt / 1.2));
+                wide[i] = wide[i - 1] ? scales[i] < .80f : scales[i] < .68f;
+            }
+        }
+
         double maxSpeed = camera.RearFraction > 0 ? RearFollowSpeed : double.PositiveInfinity;
         var targets = new FollowPose[path.Length];
         for (int i = 0; i < path.Length; i++)
         {
-            var target = camera.Place(curve.Position(i), screenCenter, headings[i]);
+            var target = camera.Place(curve.Position(i), screenCenter, headings[i], scales?[i] ?? 1);
             if (i > 0)
             {
                 double dt = samples[i].Time - samples[i - 1].Time;
@@ -74,28 +100,17 @@ internal sealed class FollowTrack
         }
 
         centers[0] = targets[0].ViewCenter;
-        int pauseStart = -1;
+        bool limited = false;
         for (int i = 1; i < path.Length; i++)
         {
             var ideal = targets[i];
             double dt = samples[i].Time - samples[i - 1].Time;
-            double maxStep = pauseStart < 0 ? maxSpeed * dt : Math.Min(ResumeSpeed, maxSpeed) * dt;
+            double maxStep = (limited ? Math.Min(ResumeSpeed, maxSpeed) : maxSpeed) * dt;
             var candidate = pan is null ? ideal.ViewCenter
-                : pan.Move(centers[i - 1], ideal.ViewCenter, ideal.Rotation, maxStep);
+                : pan.Move(centers[i - 1], ideal.ViewCenter, ideal.Rotation, maxStep, ideal.Scale);
+            // Keep every boundary-limited position, including during playback interpolation.
             centers[i] = candidate;
-            if (candidate == ideal.ViewCenter)
-            {
-                pauseStart = -1;
-                continue;
-            }
-
-            if (pauseStart < 0) pauseStart = i;
-            if (pan!.ContainsAircraft(path[i], candidate, ideal.Rotation)) continue;
-
-            // Discard an infeasible pause before playback, so the camera does not
-            // jump to catch up when a folded route would clip the aircraft.
-            for (int j = pauseStart; j <= i; j++) centers[j] = targets[j].ViewCenter;
-            pauseStart = -1;
+            limited = candidate != ideal.ViewCenter;
         }
     }
 
@@ -112,7 +127,11 @@ internal sealed class FollowTrack
 
         double distance = Math.Sqrt(x * x + y * y);
         float fraction = (float)Math.Min(1, maxSpeed * dt / distance);
-        var shift = FollowPan.Rotate(new(x * fraction, y * fraction), -rotation);
+        // A tight viewport can turn normal flight speed into hundreds of pixels per second.
+        // Allow the camera to exceed its smoothing speed only enough to bound the lag.
+        var shift = FollowPan.Rotate(new(
+            (float)(difference.X - Math.Clamp(difference.X - x * fraction, -maxLag, maxLag)),
+            (float)(difference.Y - Math.Clamp(difference.Y - y * fraction, -maxLag, maxLag))), -rotation);
         return new(center.X + shift.X, center.Y + shift.Y);
 
         float AdvanceAxis(float value)
@@ -131,7 +150,11 @@ internal sealed class FollowTrack
     {
         var center = FollowCurve.Interpolate(centers[index], centers[next], fraction);
         float rotation = camera.HeadingUp ? -Heading(index, next, fraction) : 0;
-        var offset = FollowPan.Rotate(new(aircraft.X - center.X, aircraft.Y - center.Y), rotation);
-        return new(new(screenCenter.X + offset.X, screenCenter.Y + offset.Y), center, rotation);
+        float scale = scales is null ? 1 : scales[index] + (scales[next] - scales[index]) * fraction;
+        bool useWide = wide?[fraction >= 1 ? next : index] ?? false;
+        var offset = FollowPan.Rotate(new((aircraft.X - center.X) * scale, (aircraft.Y - center.Y) * scale), rotation);
+        if (!constrained && !FollowPan.ContainsOffset(camera.Style, offset))
+            return camera.Place(aircraft, screenCenter, Heading(index, next, fraction), scale) with { Wide = useWide };
+        return new(new(screenCenter.X + offset.X, screenCenter.Y + offset.Y), center, rotation, scale, useWide);
     }
 }

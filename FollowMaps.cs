@@ -1,20 +1,14 @@
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
-using System.Security.Cryptography;
-using System.Text;
 
 namespace DjiMinimap;
 
 internal static partial class Maps
 {
-    // Successful responses are retained for the current session only.
-    private static readonly Dictionary<string, byte[]> AmapSession = new();
-    private static readonly Queue<string> AmapOrder = new();
-    private const int AmapCacheLimit = 64;
     private static readonly AmapRequestGate AmapGate = new();
 
     public static async Task<MapResult?> Follow(Flight flight, MapSource mode, CoordinateSystem input,
-        string key, OsmTileSource tileSource, int diameter, float coverageRadius, Func<(int Needed, string Note)?, (int Needed, Size Size, string Note)?, bool?> confirm, IProgress<MapProgress> progress, CancellationToken ct)
+        string key, OsmTileSource tileSource, int diameter, float coverageRadius, Func<(int Needed, string Note)?, (int Needed, Size Size, string Note)?, bool?> confirm, IProgress<MapProgress> progress, CancellationToken ct, int detail = 0, int? maxAmapZoom = null)
     {
         var notes = new List<string>();
         if (mode is MapSource.Auto or MapSource.Amap)
@@ -24,13 +18,14 @@ internal static partial class Maps
             {
                 try
                 {
-                    var clear = TryPlanAmap(flight, input, key, diameter, coverageRadius);
-                    var single = clear?.Requests.Length == 1 ? clear : PlanSingleAmap(flight, input, key, diameter, coverageRadius);
+                    var clear = TryPlanAmap(flight, input, key, diameter, coverageRadius, detail, maxAmapZoom);
+                    var single = maxAmapZoom.HasValue ? null
+                        : clear?.Requests.Length == 1 ? clear : PlanSingleAmap(flight, input, key, diameter, coverageRadius, detail);
                     if (clear is null && single is null)
                         throw new InvalidDataException("此视野的高德底图覆盖超出范围。");
                     bool alreadySingle = clear?.Requests.Length == 1;
-                    bool? chooseSingle = clear?.Needed == 0 && alreadySingle ? false :
-                        confirm(alreadySingle || clear is null ? null : (clear.Needed, clear.View.RasterScaleNote),
+                    bool? chooseSingle = clear?.Needed == 0 && (alreadySingle || maxAmapZoom.HasValue) ? false :
+                        confirm(alreadySingle && !maxAmapZoom.HasValue || clear is null ? null : (clear.Needed, clear.View.RasterScaleNote),
                             single is null ? null : (single.Needed, single.Requests[0].Area.Size, single.View.RasterScaleNote));
                     if (chooseSingle is null) return null;
                     var plan = (chooseSingle.Value ? single : clear)!;
@@ -51,7 +46,6 @@ internal static partial class Maps
                         var composed = await Task.Run(() => Compose(plan.View, images, ct), ct).ConfigureAwait(false);
                         string modeLabel = plan.Requests.Length == 1 ? "单张底图" : "本地拼接";
                         string note = $"高德地图 · {modeLabel} · 新增 {plan.Needed} 次请求";
-                        if (plan.View.RasterScaleNote.Length > 0) note += $" · {plan.View.RasterScaleNote}";
                         return new(plan.View, null, MapSource.Amap, note, composed);
                     }
                     finally
@@ -66,23 +60,28 @@ internal static partial class Maps
             }
         }
 
+        if (maxAmapZoom.HasValue)
+        {
+            ct.ThrowIfCancellationRequested();
+            return null;
+        }
+
         if (mode is MapSource.Auto or MapSource.Amap or MapSource.Osm)
         {
             try
             {
                 if (tileSource.IsPublic)
                 {
-                    var previewView = new MapView(flight, input, MapSource.Osm, diameter);
+                    var previewView = new MapView(flight, input, MapSource.Osm, diameter, detail: detail);
                     var live = new OsmLiveTiles(previewView, async (x, y, token) =>
                         Decode(await ReadTile(tileSource.Url(previewView.Zoom, x, y), token, true).ConfigureAwait(false)));
-                    notes.Add($"OpenStreetMap · 按视窗加载 · Z{previewView.Zoom}");
+                    notes.Add($"OpenStreetMap · 按视窗加载");
                     return new(previewView, null, MapSource.Osm, string.Join(" → ", notes), LiveTiles: live);
                 }
 
-                var (view, tiles, reduced) = OsmCoverage.Plan(flight, input, diameter, coverageRadius);
+                var (view, tiles, reduced) = OsmCoverage.Plan(flight, input, diameter, coverageRadius, detail: detail);
                 var composed = await LoadFollowTiles(tileSource, view, tiles, progress, ct).ConfigureAwait(false);
                 notes.Add(reduced ? $"{tileSource.Name} · 已降低底图细节" : tileSource.Name);
-                if (view.RasterScaleNote.Length > 0) notes.Add(view.RasterScaleNote);
                 return new(view, null, MapSource.Osm, string.Join(" → ", notes), composed, tileSource.Attribution);
             }
             catch (InvalidDataException ex) { notes.Add(ex.Message); }
@@ -137,11 +136,13 @@ internal static partial class Maps
 
     private sealed record AmapPlan(MapView View, (Rectangle Area, string Url)[] Requests, int Needed);
 
-    private static AmapPlan? TryPlanAmap(Flight flight, CoordinateSystem input, string key, int diameter, float coverageRadius)
+    private static AmapPlan? TryPlanAmap(Flight flight, CoordinateSystem input, string key, int diameter, float coverageRadius, int detail, int? maxZoom)
     {
         for (int reduction = 0; ; reduction++)
         {
-            var view = new MapView(flight, input, MapSource.Amap, diameter, reduction);
+            var view = new MapView(flight, input, MapSource.Amap, diameter, reduction, detail: detail);
+            if (view.Zoom > maxZoom)
+                continue;
             try
             {
                 var areas = PlanDetailed(view, coverageRadius);
@@ -165,11 +166,11 @@ internal static partial class Maps
         }
     }
 
-    private static AmapPlan? PlanSingleAmap(Flight flight, CoordinateSystem input, string key, int diameter, float coverageRadius)
+    private static AmapPlan? PlanSingleAmap(Flight flight, CoordinateSystem input, string key, int diameter, float coverageRadius, int detail)
     {
         for (int reduction = 0; ; reduction++)
         {
-            var view = new MapView(flight, input, MapSource.Amap, diameter, reduction);
+            var view = new MapView(flight, input, MapSource.Amap, diameter, reduction, detail: detail);
             var area = Coverage.Bounds(view.NativeRoute(), NativeRadius(view, coverageRadius));
             if (area.Width <= 1024 && area.Height <= 1024)
                 return CreateAmapPlan(view, [area], key);
@@ -182,7 +183,7 @@ internal static partial class Maps
     private static AmapPlan CreateAmapPlan(MapView view, Rectangle[] areas, string key)
     {
         var requests = areas.Select(area => (Area: area, Url: AmapUrl(view, area, key))).ToArray();
-        int needed = requests.Select(r => CacheId(r.Url)).Distinct().Count(id => GetCached(id) is null);
+        int needed = requests.Select(r => MapDiskCache.PathFor("amap", r.Url)).Distinct().Count(path => !MapDiskCache.IsFresh(path));
         return new(view, requests, needed);
     }
 
@@ -225,33 +226,27 @@ internal static partial class Maps
             $"https://restapi.amap.com/v3/staticmap?location={lon:F6},{lat:F6}&zoom={view.Zoom}&size={area.Width}*{area.Height}&scale=1&key={Uri.EscapeDataString(key)}");
     }
 
-    private static string CacheId(string url) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(url)));
-
-    private static byte[]? GetCached(string id)
-    {
-        lock (AmapSession) return AmapSession.GetValueOrDefault(id);
-    }
-
     private static async Task<Bitmap> ReadAmapPatch(string url, Size size, CancellationToken ct, Action? retrying = null)
     {
-        string id = CacheId(url);
-        byte[]? cached = GetCached(id);
-        var data = cached ?? await AmapGate.Run(token => FetchAmapBytes(url, token), ct, retrying).ConfigureAwait(false);
-        var image = Decode(data);
-        if (image.Size != size)
+        string path = MapDiskCache.PathFor("amap", url);
+        if (await MapDiskCache.Read(path, ct).ConfigureAwait(false) is { } cached &&
+            DecodeCached(cached, size) is { } cachedImage)
+            return cachedImage;
+
+        var response = await AmapGate.Run(token => FetchAmapBytes(url, token), ct, retrying).ConfigureAwait(false);
+        var image = Decode(response.Bytes);
+        try
+        {
+            if (image.Size != size)
+                throw new AmapException("高德返回的底图尺寸与请求不一致");
+            await MapDiskCache.Write(path, response.Bytes, response.Expiry, ct).ConfigureAwait(false);
+            return image;
+        }
+        catch
         {
             image.Dispose();
-            throw new AmapException("高德返回的底图尺寸与请求不一致");
+            throw;
         }
-        if (cached is null)
-        {
-            lock (AmapSession)
-            {
-                if (AmapSession.TryAdd(id, data)) AmapOrder.Enqueue(id);
-                if (AmapOrder.Count > AmapCacheLimit) AmapSession.Remove(AmapOrder.Dequeue());
-            }
-        }
-        return image;
     }
 
     private static MapPatch ToPatch(MapView view, Rectangle area, Bitmap image)

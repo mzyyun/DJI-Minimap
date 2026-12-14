@@ -8,50 +8,76 @@ namespace DjiMinimap;
 internal static class Program
 {
     [STAThread]
-    private static void Main()
+    private static void Main(string[] args)
     {
         ApplicationConfiguration.Initialize();
-        Application.Run(new MainWindow());
+        using var window = new MainWindow();
+        if (args.Length == 1 && Path.GetExtension(args[0]).Equals(".djiminimap", StringComparison.OrdinalIgnoreCase))
+            window.Shown += async (_, _) => await window.OpenProjectFile(args[0]);
+        Application.Run(window);
     }
 }
 
 internal sealed partial class MainWindow : Form
 {
-    private static readonly Color Page = Color.FromArgb(15, 23, 29);
-    private static readonly Color PanelColor = Color.FromArgb(23, 35, 43);
-    private static readonly Color Accent = Color.FromArgb(93, 255, 208);
-    private static readonly Color Muted = Color.FromArgb(170, 196, 204);
-    private readonly Preview preview = new() { Dock = DockStyle.Fill };
-    private readonly TrackBar seek = new() { Minimum = 0, Maximum = 10000, TickStyle = TickStyle.None, AutoSize = false, Height = 30, Anchor = AnchorStyles.Left | AnchorStyles.Right };
-    private readonly Label timestamp = new() { AutoSize = true };
-    private readonly Label importStatus = new() { AutoSize = true, ForeColor = Muted };
-    private readonly Label mapStatus = new() { AutoSize = true, ForeColor = Muted };
-    private readonly Label exportStatus = new() { AutoSize = true, ForeColor = Muted };
-    private readonly ComboBox routeSmoothing = new() { DropDownStyle = ComboBoxStyle.DropDownList };
-    private readonly ComboBox headingSmoothing = new() { DropDownStyle = ComboBoxStyle.DropDownList };
+    private readonly Preview preview = new() { AccessibleName = "航迹预览", TabStop = true };
+    private readonly TimelineBar seek = new();
+    private readonly Label timestamp = Note();
+    private readonly Label importStatus = Note();
+    private readonly Label mapStatus = Note();
+    private readonly Label exportStatus = Note();
+    private readonly ChoiceBox routeSmoothing = new();
+    private readonly ChoiceBox headingSmoothing = new();
     private MotionSettings Smoothing => new((SmoothingLevel)routeSmoothing.SelectedIndex,
         (SmoothingLevel)headingSmoothing.SelectedIndex);
-    private readonly ComboBox mapMode = new() { DropDownStyle = ComboBoxStyle.DropDownList };
+    private readonly ChoiceBox mapMode = new();
     private readonly NumericUpDown panDeadZone = new()
     {
         Maximum = FollowTrack.MaximumPanDeadZone, Value = FollowTrack.DefaultPanDeadZone
     };
-    private readonly CheckBox limitFollow = new() { Text = "视窗到达航线边界时暂停平移", Checked = true, AutoSize = true };
+    private readonly CheckBox limitFollow = new() { Text = "视窗到达航线边界时暂停平移", Checked = true };
     private readonly NumericUpDown aircraftPosition = new() { Maximum = 100, Increment = 5 };
-    private readonly ComboBox mapShape = new() { DropDownStyle = ComboBoxStyle.DropDownList };
+    private readonly ChoiceBox mapShape = new();
     private readonly NumericUpDown borderWidth = new() { Maximum = 12, Value = 2 };
-    private readonly CheckBox showNorth = new() { Text = "显示北向标", Checked = true, AutoSize = true };
+    private readonly CheckBox showNorth = new() { Text = "显示北向标", Checked = true };
     private Color borderColor = MapStyle.DefaultBorderColor;
-    private MapStyle Style => new((MapShape)mapShape.SelectedIndex, (float)borderWidth.Value, borderColor, showNorth.Checked);
+    private MapStyle Style => new((MapShape)mapShape.SelectedIndex, (float)borderWidth.Value, borderColor, showNorth.Checked)
+        { Attribution = Credit };
     private FollowCamera Camera => ViewDiameter > 0
-        ? new(mapMode.SelectedIndex == 2, Style, (float)(aircraftPosition.Value / 100)) : default;
-    private readonly ComboBox viewSize = new() { DropDownStyle = ComboBoxStyle.DropDownList };
+        ? new(mapMode.SelectedIndex == 2, Style, (float)(aircraftPosition.Value / 100), AltitudeZoomEnabled) : default;
+    private readonly ChoiceBox viewSize = new();
+    private readonly NumericUpDown customView = new() { Minimum = 50, Maximum = 50000, Value = 500, Increment = 50, ThousandsSeparator = true };
+    private const int DefaultAltitudeView = 1000;
+    private readonly NumericUpDown altitudeView = new()
+    {
+        Minimum = 100, Maximum = 25000, Value = DefaultAltitudeView, Increment = 50, ThousandsSeparator = true
+    };
+    private readonly ChoiceBox mapDetail = new();
+    private int DetailOffset => mapDetail.SelectedIndex switch { 1 => -1, 2 => 1, _ => 0 };
+    private bool AltitudeZoomSelected => mapMode.SelectedIndex > 0 && viewSize.SelectedIndex == 4;
+    private bool AltitudeZoomEnabled => AltitudeZoomSelected && MapFlight.Samples.Any(s => s.RelativeAltitude.HasValue);
+    private bool CustomViewVisible => ViewDiameter > 0 && viewSize.SelectedIndex == 3;
+
+    private void InvalidateMapSettings()
+    {
+        if (closing || restoringProject) return;
+        trimRefresh.Stop();
+        reloadOnlineFollow = false;
+        StopMapLoading();
+        SetMap(Maps.Grid(MapFlight, InputCoordinates, "取景或细节已更新。按 F5 加载在线底图。", ViewDiameter, Style.Shape));
+    }
+
+    private static string MapStatusText(MapResult result) => result.Source == MapSource.Grid ? result.Note :
+        $"{result.Note} · Z{result.View.Zoom}" +
+        (result.View.Zoom < result.View.RequestedZoom ? $"（目标 Z{result.View.RequestedZoom}）" : "") +
+        (result.View.RasterScaleNote.Length > 0 ? $" · {result.View.RasterScaleNote}" : "");
+
     private int ViewDiameter => mapMode.SelectedIndex > 0 ? (viewSize.SelectedIndex + 1) switch
     {
-        1 => 250, 2 => 500, _ => 1000
+        1 => 250, 2 => 500, 4 => (int)customView.Value, 5 => (int)altitudeView.Value, _ => 1000
     } : 0;
-    private readonly ComboBox source = new() { DropDownStyle = ComboBoxStyle.DropDownList };
-    private readonly ComboBox coordinates = new() { DropDownStyle = ComboBoxStyle.DropDownList };
+    private readonly ChoiceBox source = new();
+    private readonly ChoiceBox coordinates = new();
     private readonly NumericUpDown mapX = new() { Minimum = -256, Maximum = 256 };
     private readonly NumericUpDown mapY = new() { Minimum = -256, Maximum = 256 };
     private CoordinateSystem InputCoordinates => (CoordinateSystem)coordinates.SelectedIndex;
@@ -59,19 +85,22 @@ internal sealed partial class MainWindow : Form
     private readonly TextBox tileTemplate = new() { PlaceholderText = "自定义 XYZ 地址（留空用公共瓦片）", UseSystemPasswordChar = true };
     private readonly TextBox tileAttribution = new() { PlaceholderText = "瓦片服务署名（可选）", MaxLength = 64 };
     private readonly TextBox key = new() { PlaceholderText = "高德 Web 服务 Key（可留空）", UseSystemPasswordChar = true };
-    private readonly ComboBox resolution = new() { DropDownStyle = ComboBoxStyle.DropDownList };
+    private static readonly int[] OutputSizes = [512, 768, 1024];
+    private readonly ChoiceBox resolution = new();
+    private int OutputSize => OutputSizes[resolution.SelectedIndex];
+    private readonly CheckBox fitVideo = new() { Text = "MOV 画幅跟随地图形状", Checked = true };
     private readonly TextBox fps = new() { Text = "30" };
     private readonly NumericUpDown offset = new()
     {
         DecimalPlaces = 3, Minimum = -86400, Maximum = 86400, Increment = .1m
     };
-    private readonly Button play = MakeButton("播放");
-    private readonly Button still = MakeButton("导出透明 PNG");
-    private readonly Button sequence = MakeButton("导出 PNG 序列");
-    private readonly Button videoExport = MakeButton("导出透明 MOV");
-    private readonly Button cancel = MakeButton("取消导出");
+    private readonly CommandButton play = MakeButton("播放", ButtonRole.Normal, CommandIcon.Play);
+    private readonly CommandButton still = MakeButton("导出透明 PNG");
+    private readonly CommandButton sequence = MakeButton("导出 PNG 序列");
+    private readonly CommandButton videoExport = MakeButton("导出透明 MOV", ButtonRole.Primary);
+    private readonly CommandButton cancel = MakeButton("取消导出");
     private readonly ProgressBar mapProgress = new() { Height = 10, Visible = false };
-    private readonly Button cancelMap = MakeButton("取消底图加载");
+    private readonly CommandButton cancelMap = MakeButton("取消底图加载");
     private readonly ProgressBar progress = new() { Maximum = 100, Height = 8, Visible = false };
     private readonly System.Windows.Forms.Timer timer = new() { Interval = 16 };
     private readonly Stopwatch watch = new();
@@ -88,38 +117,19 @@ internal sealed partial class MainWindow : Form
     public MainWindow()
     {
         Text = "DJI 航迹小地图";
-        Font = new Font("Microsoft YaHei UI", 10);
+        if (!Application.ExecutablePath.StartsWith(@"\\", StringComparison.Ordinal))
+            Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+        SuspendLayout();
+        AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
-        BackColor = Page;
-        ForeColor = Color.FromArgb(230, 243, 245);
-        MinimumSize = new Size(900, 680);
-        ClientSize = new Size(1060, 760);
+        Font = new Font("Microsoft YaHei UI", 9.5f);
+        headingFont = new Font(Font, FontStyle.Bold);
         StartPosition = FormStartPosition.CenterScreen;
         AllowDrop = true;
 
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1 };
-        layout.Margin = Padding.Empty;
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 340));
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        Controls.Add(layout);
-        var scroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = PanelColor, Margin = Padding.Empty };
-        var side = new TableLayoutPanel
-        {
-            Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            ColumnCount = 1, Padding = new Padding(16, 14, 16, 12), Margin = Padding.Empty
-        };
-        side.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        scroll.Controls.Add(side);
-        layout.Controls.Add(scroll, 0, 0);
-        side.ClientSizeChanged += (_, _) =>
-        {
-            int width = Math.Max(1, side.ClientSize.Width - side.Padding.Horizontal - 6);
-            foreach (var label in new[] { importStatus, mapStatus, exportStatus, settingsStatus })
-                label.MaximumSize = new Size(width, 0);
-        };
-
-        source.Items.AddRange(["自动回退", "优先高德", "优先 OpenStreetMap", "离线网格"]);
+        source.Items.AddRange(["自动回退", "优先高德", "优先 OpenStreetMap", "离线网格", "天地图"]);
+        tdLayer.Items.AddRange(["矢量地图", "卫星影像"]);
+        tdLayer.SelectedIndex = 0;
         source.SelectedIndex = 0;
         foreach (var option in new[] { routeSmoothing, headingSmoothing })
         {
@@ -131,134 +141,54 @@ internal sealed partial class MainWindow : Form
         mapShape.Items.AddRange(["圆形", "正方形", "横向长方形", "纵向长方形"]);
         mapShape.SelectedIndex = 0;
         mapMode.SelectedIndex = 0;
-        viewSize.Items.AddRange(["视野直径约 250 米", "视野直径约 500 米", "视野直径约 1 公里"]);
+        viewSize.Items.AddRange(["视野直径约 250 米", "视野直径约 500 米", "视野直径约 1 公里", "自定义范围", "随飞行高度自动缩放"]);
+        mapDetail.Items.AddRange(["自动", "较低（−1 级）", "较高（+1 级）"]);
+        mapDetail.SelectedIndex = 0;
         viewSize.SelectedIndex = 1;
         viewSize.Enabled = false;
         coordinates.Items.AddRange(["SRT 坐标 · WGS-84（GPS）", "SRT 坐标 · GCJ-02（高德）"]);
         coordinates.SelectedIndex = 0;
         mapX.Enabled = mapY.Enabled = false;
-        resolution.Items.AddRange(["512 × 512", "768 × 768", "1024 × 1024"]);
+        foreach (int size in OutputSizes) resolution.Items.Add($"{size} px");
         resolution.SelectedIndex = 0;
+        yawReference.Items.AddRange(["云台朝向 · 跟随飞机机头", "云台偏航 · 相对地图北", "云台偏航 · 相对机身", "云台偏航 · 已校准到机头"]);
+        yawReference.SelectedIndex = (int)CameraYawMode.AircraftForward;
+        InitializeCredit();
+        InitializeOverlayPlacement();
         RestoreSettings();
-        var openSrt = MakeButton("打开 SRT");
-        var openMp4 = MakeButton("匹配 MP4");
-        var demoButton = MakeButton("载入示例");
-        var refresh = MakeButton("加载底图");
-        var pickBorder = MakeButton("边框颜色");
-        pickBorder.FlatAppearance.BorderColor = borderColor;
-        pickBorder.Click += (_, _) =>
-        {
-            using var dialog = new ColorDialog { Color = borderColor, FullOpen = true };
-            if (dialog.ShowDialog(this) != DialogResult.OK) return;
-            borderColor = dialog.Color;
-            pickBorder.FlatAppearance.BorderColor = borderColor;
-            UpdateRenderer();
-        };
-        var aircraftField = Field("飞机后置（%）", aircraftPosition);
-        aircraftField.Visible = limitFollow.Visible = viewSize.Enabled = ViewDiameter > 0;
-        var panDeadZoneField = Field("平移死区（像素）", panDeadZone);
-        panDeadZoneField.Visible = ViewDiameter > 0;
-        var amapHelp = MakeButton("高德设置帮助");
-        amapHelp.Click += (_, _) => MessageBox.Show(this,
-            "在高德开放平台控制台进入「应用管理」，创建应用并添加 Key，服务平台选「Web 服务」。把 Key 粘贴到左栏，选择「优先高德」并点击「加载底图」。\n\n完整流程及错误码说明见软件目录里的《使用说明.txt》。",
-            "高德设置帮助", MessageBoxButtons.OK, MessageBoxIcon.Information);
-        videoExport.BackColor = Accent;
-        videoExport.ForeColor = Page;
-        cancel.Visible = false;
-
-        AddRow(side, new Label
-        {
-            Text = "DJI 航迹小地图", AutoSize = true, Font = new Font(Font.FontFamily, 17, FontStyle.Bold),
-            Margin = new Padding(0, 0, 0, 9)
-        });
-        AddRow(side, TwoColumns(openSrt, openMp4));
-        AddRow(side, demoButton);
-        AddRow(side, importStatus);
-        AddRow(side, Caption("地图底图"));
-        AddRow(side, mapMode);
-        AddRow(side, viewSize);
-        AddRow(side, aircraftField);
-        AddRow(side, limitFollow);
-        AddRow(side, panDeadZoneField);
-        AddRow(side, source);
-        AddRow(side, coordinates);
-        AddRow(side, key);
-        AddRow(side, tileTemplate);
-        AddRow(side, tileAttribution);
-        AddRow(side, TwoColumns(refresh, amapHelp));
-        AddRow(side, mapStatus);
-        AddRow(side, mapProgress);
-        cancelMap.Visible = false;
-        AddRow(side, cancelMap);
-        cancelMap.Click += (_, _) => mapRequest?.Cancel();
-        AddRow(side, TwoColumns(Field("高德右移（px）", mapX), Field("高德下移（px）", mapY)));
-        AddRow(side, TwoColumns(Field("航线平滑", routeSmoothing), Field("航向平滑", headingSmoothing)));
-        AddRow(side, Caption("小地图样式"));
-        AddRow(side, mapShape);
-        AddRow(side, TwoColumns(Field("边框粗细（px）", borderWidth), pickBorder));
-        AddRow(side, showNorth);
-        AddRow(side, Caption("导出设置"));
-        AddRow(side, resolution);
-        AddRow(side, TwoColumns(Field("帧率", fps), Field("航迹延后（秒）", offset)));
-        AddRow(side, videoExport);
-        AddRow(side, still);
-        AddRow(side, sequence);
-        AddRow(side, progress);
-        AddRow(side, cancel);
-        AddRow(side, exportStatus);
-        var saveSettings = MakeButton("保存配置");
-        saveSettings.Click += (_, _) => SaveSettings();
-        AddRow(side, saveSettings);
-        AddRow(side, settingsStatus);
-
-        var stage = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 3, ColumnCount = 1, Padding = new Padding(14) };
-        stage.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        stage.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        stage.Controls.Add(preview, 0, 0);
-        var transport = new TableLayoutPanel
-        {
-            Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            ColumnCount = 3, RowCount = 1, Padding = new Padding(0, 5, 0, 0), Margin = Padding.Empty
-        };
-        transport.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        transport.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        transport.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        transport.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        timestamp.Anchor = AnchorStyles.Left;
-        timestamp.Margin = new Padding(8, 0, 0, 0);
-        play.Anchor = AnchorStyles.Left;
-        transport.Controls.Add(play, 0, 0);
-        transport.Controls.Add(seek, 1, 0);
-        transport.Controls.Add(timestamp, 2, 0);
-        stage.Controls.Add(transport, 0, 1);
-        stage.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        stage.Controls.Add(BuildTrimControls(), 0, 2);
-        layout.Controls.Add(stage, 1, 0);
+        viewSize.Enabled = ViewDiameter > 0;
+        BuildWorkspace();
+        ResumeLayout(true);
 
         openSrt.Click += async (_, _) => await OpenDialog("DJI 字幕 (*.srt)|*.srt");
         openMp4.Click += async (_, _) => await OpenDialog("航拍视频 (*.mp4)|*.mp4");
-        demoButton.Click += (_, _) => LoadDemo();
+        cancelMap.Click += (_, _) =>
+        {
+            cancelMap.Enabled = false;
+            mapRequest?.Cancel();
+        };
         refresh.Click += async (_, _) => await RefreshMap(explicitLoad: true);
         source.SelectionChangeCommitted += async (_, _) => await RefreshMap();
-        mapMode.SelectionChangeCommitted += async (_, _) =>
-        {
-            viewSize.Enabled = ViewDiameter > 0;
-            aircraftField.Visible = ViewDiameter > 0;
-            limitFollow.Visible = ViewDiameter > 0;
-            panDeadZoneField.Visible = ViewDiameter > 0;
-            await RefreshMap();
-        };
+        mapMode.SelectionChangeCommitted += async (_, _) => await RefreshMap();
         panDeadZone.ValueChanged += (_, _) => UpdateRenderer();
         limitFollow.CheckedChanged += async (_, _) => await RefreshMap();
         aircraftPosition.ValueChanged += async (_, _) => await RefreshMap();
         mapShape.SelectionChangeCommitted += async (_, _) => await RefreshMap();
         borderWidth.ValueChanged += (_, _) => UpdateRenderer();
         showNorth.CheckedChanged += (_, _) => UpdateRenderer();
-        viewSize.SelectionChangeCommitted += async (_, _) => await RefreshMap();
+        viewSize.SelectionChangeCommitted += (_, _) => InvalidateMapSettings();
+        customView.ValueChanged += (_, _) => { if (CustomViewVisible) InvalidateMapSettings(); };
+        altitudeView.ValueChanged += (_, _) => { if (AltitudeZoomSelected) InvalidateMapSettings(); };
+        mapDetail.SelectionChangeCommitted += (_, _) => InvalidateMapSettings();
         coordinates.SelectionChangeCommitted += async (_, _) => await RefreshMap();
         mapX.ValueChanged += (_, _) => UpdateRenderer();
         mapY.ValueChanged += (_, _) => UpdateRenderer();
-        key.KeyDown += async (_, e) => { if (e.KeyCode == Keys.Enter) await RefreshMap(explicitLoad: true); };
+        key.KeyDown += async (_, e) =>
+        {
+            if (e.KeyCode != Keys.Enter) return;
+            e.SuppressKeyPress = true;
+            await RefreshMap(explicitLoad: true);
+        };
         DragEnter += (_, e) => e.Effect = e.Data?.GetDataPresent(DataFormats.FileDrop) == true ? DragDropEffects.Copy : DragDropEffects.None;
         DragDrop += async (_, e) => { if (e.Data?.GetData(DataFormats.FileDrop) is string[] files) await Import(files); };
         seek.ValueChanged += (_, _) =>
@@ -267,18 +197,10 @@ internal sealed partial class MainWindow : Form
             Pause();
             ShowTime(duration * seek.Value / seek.Maximum);
         };
-        seek.KeyDown += (_, e) =>
-        {
-            if (e.KeyCode is not (Keys.Left or Keys.Right) || e.Modifiers != Keys.None || !TryFps(out double rate))
-                return;
-            e.SuppressKeyPress = true;
-            Pause();
-            double frame = current * rate;
-            double next = e.KeyCode == Keys.Left ? Math.Ceiling(frame - 1e-6) - 1 : Math.Floor(frame + 1e-6) + 1;
-            ShowTime(Math.Clamp(next / rate, 0, duration));
-        };
+        seek.FrameStep += StepFrame;
         offset.ValueChanged += (_, _) =>
         {
+            if (restoringProject) return;
             ShowTime(current);
             if (trimmedFlight is null) return;
             UpdateTrimmedFlight();
@@ -286,75 +208,36 @@ internal sealed partial class MainWindow : Form
         };
         play.Click += (_, _) =>
         {
-            if (timer.Enabled) { Pause(); return; }
+            if (timer.Enabled) { Pause(); RequestVideoPreview(current); return; }
             if (current < RangeStart || current >= RangeEnd) ShowTime(RangeStart);
             playStart = current;
             watch.Restart();
             timer.Start();
+            play.Glyph = CommandIcon.Pause;
             play.Text = "暂停";
         };
         timer.Tick += (_, _) =>
         {
             ShowTime(Math.Min(RangeEnd, playStart + watch.Elapsed.TotalSeconds));
-            if (current >= RangeEnd) Pause();
+            if (current >= RangeEnd) { Pause(); RequestVideoPreview(current); }
         };
         still.Click += async (_, _) => await Export(ExportKind.Image);
         sequence.Click += async (_, _) => await Export(ExportKind.Sequence);
         videoExport.Click += async (_, _) => await Export(ExportKind.Video);
-        cancel.Click += (_, _) => exportRequest?.Cancel();
+        cancel.Click += (_, _) =>
+        {
+            cancel.Enabled = false;
+            exportRequest?.Cancel();
+        };
         LoadDemo(resetFps: false);
-    }
-
-    private static Button MakeButton(string text) => new()
-    {
-        Text = text, AutoSize = true, MinimumSize = new Size(60, 32), FlatStyle = FlatStyle.Flat,
-        Padding = new Padding(5, 0, 5, 0), Margin = new Padding(0, 3, 5, 3)
-    };
-
-    private static Label Caption(string text) => new()
-    {
-        Text = text, AutoSize = true, ForeColor = Muted, Margin = new Padding(0, 16, 0, 3)
-    };
-
-    private static void AddRow(TableLayoutPanel table, Control control)
-    {
-        int row = table.RowCount++;
-        table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        control.Anchor = AnchorStyles.Left | AnchorStyles.Right;
-        table.Controls.Add(control, 0, row);
-    }
-
-    private static TableLayoutPanel TwoColumns(Control left, Control right)
-    {
-        var row = new TableLayoutPanel
-        {
-            ColumnCount = 2, RowCount = 1, AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = Padding.Empty
-        };
-        row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-        row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-        row.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        left.Anchor = right.Anchor = AnchorStyles.Left | AnchorStyles.Right;
-        row.Controls.Add(left, 0, 0);
-        row.Controls.Add(right, 1, 0);
-        return row;
-    }
-
-    private static Control Field(string title, Control field)
-    {
-        var group = new TableLayoutPanel
-        {
-            ColumnCount = 1, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = Padding.Empty
-        };
-        group.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        AddRow(group, new Label { Text = title, AutoSize = true, ForeColor = Muted });
-        AddRow(group, field);
-        return group;
     }
 
     private void LoadDemo(bool resetFps = true)
     {
         if (loading) return;
+        ClearCameraLog();
+        SetMatchedVideo(null);
+        currentProject = null;
         flight = Flight.Demo();
         demo = true;
         flightPath = null;
@@ -376,9 +259,11 @@ internal sealed partial class MainWindow : Form
     private async Task Import(string[] files)
     {
         if (loading || closing) return;
+        var projectFile = files.FirstOrDefault(p => Path.GetExtension(p).Equals(".djiminimap", StringComparison.OrdinalIgnoreCase));
+        if (projectFile is not null) { await OpenProjectFile(projectFile); return; }
         string? subtitle = files.FirstOrDefault(p => Path.GetExtension(p).Equals(".srt", StringComparison.OrdinalIgnoreCase));
         string? video = files.FirstOrDefault(p => Path.GetExtension(p).Equals(".mp4", StringComparison.OrdinalIgnoreCase));
-        if (subtitle is null && video is null) return;
+        if (subtitle is null && video is null) { importStatus.Text = "请选择 SRT 或 MP4 文件。"; return; }
         if (subtitle is null && video is not null)
         {
             string candidate = Path.ChangeExtension(video, ".srt");
@@ -396,6 +281,7 @@ internal sealed partial class MainWindow : Form
         }
 
         loading = true;
+        UpdateMetadata();
         importStatus.Text = "正在读取素材…";
         try
         {
@@ -416,12 +302,15 @@ internal sealed partial class MainWindow : Form
             bool changeRoute = subtitle is not null;
             if (changeRoute)
             {
+                ClearCameraLog();
                 flight = parsed;
                 flightPath = subtitle;
+                currentProject = null;
                 fileStem = Path.GetFileNameWithoutExtension(subtitle!);
                 demo = false;
                 fps.Text = savedSettings?.Fps ?? "30";
             }
+            SetMatchedVideo(video);
             duration = metadata?.Duration > 0 ? metadata.Duration : parsed.Duration;
             hasVideoDuration = metadata?.Duration > 0;
             if ((metadata?.Fps ?? parsed.EstimatedFps) is double rate)
@@ -458,7 +347,7 @@ internal sealed partial class MainWindow : Form
         {
             importStatus.Text = $"导入失败 · {ex.Message}";
         }
-        finally { loading = false; }
+        finally { loading = false; if (!closing) UpdateMetadata(); }
     }
 
     private void ResetPreview()
@@ -476,13 +365,14 @@ internal sealed partial class MainWindow : Form
         map?.Dispose();
         map = next;
         mapX.Enabled = mapY.Enabled = next.Source == MapSource.Amap && !next.View.Following;
-        mapStatus.Text = next.Note;
+        UpdateMetadata();
+        mapStatus.Text = MapStatusText(next);
         if (next.LiveTiles is { } live)
         {
             live.Changed += () =>
             {
                 if (map != next || closing) return;
-                mapStatus.Text = $"{next.Note} · {live.Complete}/{live.Total} 张" +
+                mapStatus.Text = $"{MapStatusText(next)} · {live.Complete}/{live.Total} 张" +
                     (live.Failed > 0 ? $" · {live.Failed} 张暂不可用" : "");
                 preview.Invalidate();
             };
@@ -492,16 +382,32 @@ internal sealed partial class MainWindow : Form
 
     private void UpdateRenderer()
     {
-        if (map is not null) preview.SetRenderer(new Renderer(MapFlight, map, 512, map.View.Following ? PointF.Empty : MapAdjustment, Smoothing, Camera, Style, limitFollow.Checked, (float)panDeadZone.Value));
+        if (restoringProject) return;
+        UpdateGroundDistance();
+        if (map is not null) preview.SetRenderer(new Renderer(MapFlight, map, 512, map.View.Following ? PointF.Empty : MapAdjustment, Smoothing, Camera, Style, limitFollow.Checked, (float)panDeadZone.Value, CaptureCameraOverlay()));
+        if (map?.Source == MapSource.Grid) RefreshCreditPreview();
     }
 
     private async Task RefreshMap(bool explicitLoad = false)
     {
         trimRefresh.Stop();
         reloadOnlineFollow = false;
-        if (closing || (explicitLoad && mapRequest is not null)) return;
+        if (closing || restoringProject || (explicitLoad && mapRequest is not null)) return;
         StopMapLoading();
         int diameter = ViewDiameter;
+        var selected = (MapSource)source.SelectedIndex;
+        TiandituSource? tianditu = null;
+        if (selected == MapSource.Tianditu)
+        {
+            string hint = "当前为离线网格。点击「加载底图」获取当前航段的天地图。";
+            try { tianditu = new(tdKey.Text, (TiandituLayer)tdLayer.SelectedIndex, tdLabels.Checked); }
+            catch (ArgumentException ex) { hint = ex.Message + " 当前为离线网格。"; }
+            if (!explicitLoad || tianditu is null)
+            {
+                SetMap(Maps.Grid(MapFlight, InputCoordinates, hint, diameter, Style.Shape));
+                return;
+            }
+        }
         if (diameter > 0 && !explicitLoad)
         {
             string note = (MapSource)source.SelectedIndex == MapSource.Grid
@@ -510,12 +416,11 @@ internal sealed partial class MainWindow : Form
             SetMap(Maps.Grid(MapFlight, InputCoordinates, note, diameter));
             return;
         }
-        var selected = (MapSource)source.SelectedIndex;
         if (demo && !explicitLoad && selected == MapSource.Auto) selected = MapSource.Grid;
         OsmTileSource tileSource;
         try
         {
-            tileSource = selected == MapSource.Grid ? OsmTileSource.Public
+            tileSource = selected is MapSource.Grid or MapSource.Tianditu ? OsmTileSource.Public
                 : OsmTileSource.Parse(tileTemplate.Text, tileAttribution.Text);
         }
         catch (ArgumentException ex)
@@ -525,10 +430,13 @@ internal sealed partial class MainWindow : Form
         }
         using var request = new CancellationTokenSource();
         mapRequest = request;
+        refresh.Enabled = false;
         mapStatus.Text = "正在规划底图…";
+        cancelMap.Enabled = true;
         mapProgress.Visible = cancelMap.Visible = true;
         mapProgress.Style = ProgressBarStyle.Marquee;
-        var reporter = new Progress<MapProgress>(value =>
+        UpdateActivity();
+        IProgress<MapProgress> reporter = new Progress<MapProgress>(value =>
         {
             if (mapRequest != request || request.IsCancellationRequested || closing) return;
             mapStatus.Text = value.Total > 0 ? $"{value.Stage} · {value.Completed}/{value.Total}" : value.Stage;
@@ -542,17 +450,61 @@ internal sealed partial class MainWindow : Form
         });
         try
         {
-            var next = diameter > 0
-                ? await Maps.Follow(MapFlight, selected, InputCoordinates, key.Text.Trim(), tileSource, diameter, Style.CoverageRadius + (limitFollow.Checked ? Style.CoverageRadius : Camera.MaximumRearOffset + FollowTrack.MaximumPanLag) + FollowCurve.MaximumCorrection,
-                    ConfirmAmapRequests, reporter, request.Token)
-                : await Maps.Load(MapFlight, selected, InputCoordinates, key.Text.Trim(), tileSource, Style.Shape, reporter, request.Token);
+            var route = MapFlight;
+            var input = InputCoordinates;
+            var style = Style;
+            float radius = style.CoverageRadius + (limitFollow.Checked ? style.CoverageRadius :
+                Camera.MaximumRearOffset + FollowTrack.MaximumPanLag) + FollowCurve.MaximumCorrection;
+            bool altitudeZoom = AltitudeZoomEnabled;
+            if (altitudeZoom) radius /= FollowTrack.MinimumAltitudeScale;
+            int detail = DetailOffset;
+            MapResult? next;
+            if (tianditu is not null)
+            {
+                next = await Task.Run(() => Maps.LoadTianditu(route, input, tianditu,
+                    style.Shape, diameter, radius, reporter, request.Token, detail), request.Token);
+                if (next.Source == MapSource.Tianditu) next = next with { ExtraAttribution = tdNotice.Text.Trim() };
+            }
+            else if (diameter > 0)
+                next = await Maps.Follow(route, selected, input, key.Text.Trim(), tileSource, diameter, radius,
+                    ConfirmAmapRequests, reporter, request.Token, detail);
+            else
+                next = await Maps.Load(route, selected, input, key.Text.Trim(), tileSource, style.Shape, reporter, request.Token, detail);
+            if (altitudeZoom && next is { FollowMap: not null } && next.View.Zoom > 1 &&
+                (next.Source == MapSource.Amap || next.View.Zoom == next.View.RequestedZoom) &&
+                route.Samples.Any(s => FollowTrack.AltitudeScale(s.RelativeAltitude) < .72f) &&
+                (next.Source is MapSource.Amap or MapSource.Tianditu || next.Source == MapSource.Osm && !tileSource.IsPublic))
+            {
+                try
+                {
+                    reporter.Report(new("正在加载远景层级"));
+                    using var wide = next.Source == MapSource.Tianditu && tianditu is not null
+                        ? await Task.Run(() => Maps.LoadTianditu(route, input, tianditu,
+                            style.Shape, diameter, radius, reporter, request.Token, detail - 1), request.Token)
+                        : next.Source == MapSource.Amap
+                        ? await Maps.Follow(route, MapSource.Amap, input, key.Text.Trim(), tileSource, diameter, radius,
+                            (plan, _) => ConfirmAmapWideRequests(plan?.Needed ?? 0), reporter, request.Token,
+                            detail, maxAmapZoom: next.View.Zoom - 1)
+                        : await Maps.Follow(route, MapSource.Osm, input, "", tileSource, diameter, radius,
+                            ConfirmAmapRequests, reporter, request.Token, detail - 1);
+                    if (wide is { FollowMap: { } patch } && wide.Source == next.Source && wide.View.Zoom < next.View.Zoom)
+                        next = next with { WideMap = patch with { Image = new Bitmap(patch.Image) },
+                            Note = $"{next.Note} · 远景 Z{wide.View.Zoom}" };
+                    else next = next with { Note = next.Note + " · 远景沿用主底图" };
+                }
+                catch
+                {
+                    next.Dispose();
+                    throw;
+                }
+            }
             if (request.IsCancellationRequested || closing)
             {
                 next?.Dispose();
                 if (mapRequest == request && !closing) mapStatus.Text = "已取消底图加载。";
             }
             else if (next is not null) SetMap(next);
-            else mapStatus.Text = map?.Note ?? "已取消底图请求。";
+            else mapStatus.Text = map is { } currentMap ? MapStatusText(currentMap) : "已取消底图请求。";
         }
         catch (OperationCanceledException) when (request.IsCancellationRequested)
         {
@@ -560,7 +512,11 @@ internal sealed partial class MainWindow : Form
         }
         finally
         {
-            if (mapRequest == request) StopMapLoading();
+            if (mapRequest == request)
+            {
+                StopMapLoading();
+                Report(mapStatus, 1);
+            }
         }
     }
 
@@ -568,7 +524,9 @@ internal sealed partial class MainWindow : Form
     {
         mapRequest?.Cancel();
         mapRequest = null;
+        refresh.Enabled = true;
         mapProgress.Visible = cancelMap.Visible = false;
+        UpdateActivity();
     }
 
     private bool? ConfirmAmapRequests((int Needed, string Note)? clear, (int Needed, Size Size, string Note)? single)
@@ -588,6 +546,12 @@ internal sealed partial class MainWindow : Form
             == DialogResult.OK ? single.HasValue : null;
     }
 
+    private bool? ConfirmAmapWideRequests(int needed) =>
+        MessageBox.Show(this,
+            $"远景层级预计新增 {needed} 次高德请求（限流重试另计）。取消会保留已加载的主底图。",
+            "加载高德远景层级", MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2)
+            == DialogResult.OK ? false : null;
+
     private static string ScaleHint(string note) => note.Length == 0 ? "" : $"{note}，地图文字会随图放大。";
 
     private void ShowTime(double time)
@@ -598,6 +562,8 @@ internal sealed partial class MainWindow : Form
         movingSeek = false;
         timestamp.Text = $"{FormatTime(time, precise: true)} / {FormatTime(duration, precise: true)}";
         preview.Time = time - (double)offset.Value;
+        RequestVideoPreview(time);
+        UpdateGroundDistance();
         preview.Invalidate();
     }
 
@@ -614,6 +580,7 @@ internal sealed partial class MainWindow : Form
     {
         timer.Stop();
         watch.Stop();
+        play.Glyph = CommandIcon.Play;
         play.Text = "播放";
     }
 
@@ -632,7 +599,12 @@ internal sealed partial class MainWindow : Form
     private async Task Export(ExportKind kind)
     {
         if (map is null || exportRequest is not null || closing) return;
-        if (trimRefresh.Enabled || (trimmedFlight is not null && mapRequest is not null))
+        if (UsingTianditu && map.Source != MapSource.Tianditu)
+        {
+            exportStatus.Text = "天地图尚未就绪，请先加载底图，或选择离线网格导出。";
+            return;
+        }
+        if (trimRefresh.Enabled || ((trimmedFlight is not null || UsingTianditu) && mapRequest is not null))
         {
             exportStatus.Text = "请等航段底图更新完成后再导出。";
             return;
@@ -656,6 +628,9 @@ internal sealed partial class MainWindow : Form
         double rate = 30;
         if (animated && !TryFps(out rate))
         {
+            SelectPage(4);
+            fps.Focus();
+            fps.SelectAll();
             exportStatus.Text = "请输入 1–240 的帧率，例如 29.97 或 30000/1001。";
             return;
         }
@@ -698,7 +673,8 @@ internal sealed partial class MainWindow : Form
         var capturedFlight = MapFlight;
         using var cachedTiles = animated ? map.LiveTiles?.CaptureLoadedTiles() : null;
         using var capturedMap = map.Copy(captureLive: !animated);
-        int size = new[] { 512, 768, 1024 }[resolution.SelectedIndex];
+        int size = OutputSize;
+        bool fit = fitVideo.Checked;
         double delay = (double)offset.Value;
         PointF adjustment = capturedMap.View.Following ? PointF.Empty : MapAdjustment;
         double stillTime = current - delay;
@@ -707,6 +683,7 @@ internal sealed partial class MainWindow : Form
         var style = Style;
         bool constrained = limitFollow.Checked;
         float shakeThreshold = (float)panDeadZone.Value;
+        var overlay = CaptureCameraOverlay();
         SetExporting(true);
         exportStatus.Text = cachedTiles is null ? new ExportProgress(0, frameCount, TimeSpan.Zero).Describe(kind)
             : "正在检查导出所需的公共 OpenStreetMap 本地瓦片…";
@@ -719,7 +696,7 @@ internal sealed partial class MainWindow : Form
         try
         {
             exportWork = Task.Run(() => WriteFrames(destination, kind, rate, firstFrame, frameCount,
-                capturedFlight, capturedMap, size, delay, stillTime, adjustment, smoothing, camera, style, constrained, shakeThreshold, cachedTiles, reporter, request.Token));
+                capturedFlight, capturedMap, size, fit, delay, stillTime, adjustment, smoothing, camera, style, constrained, shakeThreshold, overlay, cachedTiles, reporter, request.Token));
             await exportWork;
             if (!closing) exportStatus.Text = $"已导出 {frameCount:N0} {ExportProgress.Unit(kind)}\n{destination}";
         }
@@ -735,18 +712,22 @@ internal sealed partial class MainWindow : Form
         {
             exportRequest = null;
             exportWork = null;
-            if (!closing) SetExporting(false);
+            if (!closing)
+            {
+                SetExporting(false);
+                Report(exportStatus, 4);
+            }
         }
     }
 
     private static void WriteFrames(string destination, ExportKind kind, double fps, int firstFrame, int count,
-        Flight flight, MapResult map, int size, double offset, double stillTime, PointF adjustment, MotionSettings smoothing, FollowCamera camera, MapStyle style, bool constrained, float panDeadZone, OsmTileSnapshot? cachedTiles, IProgress<ExportProgress> progress, CancellationToken ct)
+        Flight flight, MapResult map, int size, bool fit, double offset, double stillTime, PointF adjustment, MotionSettings smoothing, FollowCamera camera, MapStyle style, bool constrained, float panDeadZone, CameraOverlay? overlay, OsmTileSnapshot? cachedTiles, IProgress<ExportProgress> progress, CancellationToken ct)
     {
         string temp = destination + ".partial-" + Guid.NewGuid().ToString("N");
         try
         {
             bool animated = kind != ExportKind.Image;
-            using var renderer = new Renderer(flight, map, size, adjustment, smoothing, camera, style, constrained, panDeadZone);
+            using var renderer = new Renderer(flight, map, size, adjustment, smoothing, camera, style, constrained, panDeadZone, overlay);
             using var cachedMap = cachedTiles is null ? null : Maps.LoadCachedPublicOsm(map.View, cachedTiles,
                 renderer.RequiredTiles(map.View, firstFrame, count, fps, offset, ct), ct).GetAwaiter().GetResult();
             if (cachedMap is not null) renderer.FollowMap = cachedMap.FollowMap;
@@ -762,7 +743,7 @@ internal sealed partial class MainWindow : Form
                 {
                     ct.ThrowIfCancellationRequested();
                     graphics.Clear(Color.Transparent);
-                    renderer.Draw(graphics, animated ? (firstFrame + i) / fps - offset : stillTime, fullRoute: !animated && !map.View.Following);
+                    renderer.Draw(graphics, bitmap, animated ? (firstFrame + i) / fps - offset : stillTime, fullRoute: !animated && !map.View.Following);
                     graphics.Flush();
                     save(bitmap, i);
                     int completed = i + 1;
@@ -775,15 +756,19 @@ internal sealed partial class MainWindow : Form
             }
 
             if (kind == ExportKind.Video)
-                AlphaVideo.Encode(temp, size, fps, write => Render((frame, _) => write(frame)), ct);
+                AlphaVideo.Encode(temp, VideoFrame.Crop(size, style.Shape, fit), fps,
+                    write => Render((frame, _) => write(frame)), ct);
             else
                 Render((frame, i) => frame.Save(kind == ExportKind.Sequence
                     ? Path.Combine(temp, $"Minimap_{i + 1:D07}.png") : temp, ImageFormat.Png));
             ct.ThrowIfCancellationRequested();
             if (kind == ExportKind.Sequence)
             {
+                string credit = MapCredit.Text(map.Source);
+                if (map.ExtraAttribution.Length > 0) credit += " " + map.ExtraAttribution;
+                if (map.Source == MapSource.Osm) credit += " https://www.openstreetmap.org/copyright";
                 File.WriteAllText(Path.Combine(temp, "Premiere.txt"), FormattableString.Invariant(
-                    $"导入 Minimap_0000001.png 时勾选「图像序列」。\n在「修改 → 解释素材」中设置帧率 {fps:0.#########} fps。\n原视频起始帧（从 0 计）：{firstFrame}。起始时间：{firstFrame / fps:0.###} 秒。帧数：{count}。底图：{cachedMap?.Note ?? map.Note}。\n瓦片服务署名：{map.ExtraAttribution}\nOpenStreetMap 署名信息：https://www.openstreetmap.org/copyright\n"));
+                    $"导入 Minimap_0000001.png 时勾选「图像序列」。\n在「修改 → 解释素材」中设置帧率 {fps:0.#########} fps。\n原视频起始帧（从 0 计）：{firstFrame}。起始时间：{firstFrame / fps:0.###} 秒。帧数：{count}。底图：{MapStatusText(cachedMap ?? map)}。\n地图署名：{credit}\n"));
                 Directory.Move(temp, destination);
             }
             else File.Move(temp, destination, true);
@@ -798,8 +783,10 @@ internal sealed partial class MainWindow : Form
     private void SetExporting(bool value)
     {
         still.Enabled = sequence.Enabled = videoExport.Enabled = !value;
+        cancel.Enabled = true;
         cancel.Visible = progress.Visible = value;
         progress.Value = 0;
+        UpdateActivity();
     }
 
     protected override async void OnFormClosing(FormClosingEventArgs e)
@@ -818,13 +805,15 @@ internal sealed partial class MainWindow : Form
         }
         closing = true;
         mapRequest?.Cancel();
+        cameraImport?.Cancel();
         trimRefresh.Dispose();
+        StopVideoPreview();
         timer.Dispose();
         map?.Dispose();
     }
 }
 
-internal sealed class Preview : Control
+internal sealed partial class Preview : Control
 {
     private readonly Bitmap frame = new(512, 512, PixelFormat.Format32bppPArgb);
     private Renderer? renderer;
@@ -834,7 +823,14 @@ internal sealed class Preview : Control
     {
         DoubleBuffered = true;
         ResizeRedraw = true;
-        BackColor = Color.FromArgb(12, 19, 24);
+        SetStyle(ControlStyles.Selectable, true);
+    }
+
+    public void SetCredit(AttributionStyle options, MapSource? sampleSource, string? extra)
+    {
+        if (renderer is null) return;
+        renderer.SetCredit(options, sampleSource, extra);
+        Invalidate();
     }
 
     public void SetRenderer(Renderer next)
@@ -850,17 +846,23 @@ internal sealed class Preview : Control
         using (var g = Graphics.FromImage(frame))
         {
             g.Clear(Color.Transparent);
-            renderer?.Draw(g, Time);
+            renderer?.Draw(g, frame, videoFrame is null ? Time : videoTime - VideoOffset);
         }
-        int size = Math.Max(1, Math.Min(Width, Height) - 34);
+        if (renderer is null) return;
+        var layout = PreviewGeometry.Fit(ClientSize, DeviceDpi, renderer.MapBounds);
+        var video = DrawVideo(e.Graphics);
+        var destination = video.IsEmpty ? layout.Destination : PositionOverlay(video, layout.Source.Size);
         e.Graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
-        e.Graphics.DrawImage(frame, (Width - size) / 2, (Height - size) / 2, size, size);
+        e.Graphics.DrawImage(frame, destination, layout.Source, GraphicsUnit.Pixel);
+        if (Focused && ShowFocusCues)
+            ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(ClientRectangle, -3, -3), ForeColor, BackColor);
     }
 
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
+            videoFrame?.Dispose();
             frame.Dispose();
             renderer?.Dispose();
         }

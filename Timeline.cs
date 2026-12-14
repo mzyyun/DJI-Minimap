@@ -2,7 +2,7 @@ namespace DjiMinimap;
 
 internal sealed partial class MainWindow
 {
-    private readonly Label trimStatus = new() { AutoSize = true, ForeColor = Muted };
+    private readonly Label trimStatus = Note();
     private double? inPoint, outPoint;
     private Flight? trimmedFlight;
     private Flight MapFlight => trimmedFlight ?? flight;
@@ -11,23 +11,24 @@ internal sealed partial class MainWindow
     private double RangeStart => inPoint ?? 0;
     private double RangeEnd => outPoint ?? duration;
 
-    private Control BuildTrimControls()
+    private readonly CommandButton markIn = MakeButton("设为入点");
+    private readonly CommandButton markOut = MakeButton("设为出点");
+    private readonly CommandButton reset = MakeButton("清除入出点", ButtonRole.Quiet);
+
+    private void ClearTrim()
     {
-        var row = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Margin = Padding.Empty };
-        var markIn = MakeButton("设为入点");
-        var markOut = MakeButton("设为出点");
-        var reset = MakeButton("清除入出点");
-        markIn.Click += (_, _) => MarkTrim(start: true);
-        markOut.Click += (_, _) => MarkTrim(start: false);
-        reset.Click += (_, _) =>
-        {
-            if (loading || trimmedFlight is null) return;
-            SetTrim(null, null);
-            RefreshTrimmedMap();
-        };
-        trimRefresh.Tick += async (_, _) => await RefreshMap(explicitLoad: reloadOnlineFollow);
-        row.Controls.AddRange([markIn, markOut, reset, trimStatus]);
-        return row;
+        if (loading || trimmedFlight is null) return;
+        SetTrim(null, null);
+        RefreshTrimmedMap();
+    }
+
+    private void StepFrame(int direction)
+    {
+        if (!TryFps(out double rate)) { SelectPage(4); fps.Focus(); exportStatus.Text = "请先输入有效帧率。"; return; }
+        Pause();
+        double frame = current * rate;
+        double next = direction < 0 ? Math.Ceiling(frame - 1e-6) - 1 : Math.Floor(frame + 1e-6) + 1;
+        ShowTime(Math.Clamp(next / rate, 0, duration));
     }
 
     private void MarkTrim(bool start)
@@ -49,9 +50,13 @@ internal sealed partial class MainWindow
         inPoint = start is >= 0 && start < duration ? start : null;
         outPoint = end > RangeStart && end < duration ? end : null;
         UpdateTrimmedFlight();
+        seek.SetRange(RangeStart / duration, RangeEnd / duration);
+        reset.Enabled = trimmedFlight is not null;
         trimStatus.Text = trimmedFlight is not null
             ? $"航段 {FormatTime(RangeStart, precise: true)} – {FormatTime(RangeEnd, precise: true)}"
             : "航段 · 全程";
+        rangeSummary.Text = $"{trimStatus.Text}  ·  时长 {FormatTime(RangeEnd - RangeStart, true)}";
+        tips.SetToolTip(trimStatus, rangeSummary.Text);
     }
 
     private void UpdateTrimmedFlight()
@@ -64,7 +69,7 @@ internal sealed partial class MainWindow
 
     private void RefreshTrimmedMap()
     {
-        reloadOnlineFollow |= ViewDiameter > 0 &&
+        reloadOnlineFollow |= !UsingTianditu && ViewDiameter > 0 &&
             (map?.Source is MapSource.Amap or MapSource.Osm || mapRequest is not null);
         StopMapLoading();
         SetMap(Maps.Grid(MapFlight, InputCoordinates, diameter: ViewDiameter, overviewShape: Style.Shape));

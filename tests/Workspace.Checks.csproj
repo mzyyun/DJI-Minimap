@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Checks.cs;../VideoFrame.cs;../VideoInfo.cs;../WorkspaceGeometry.cs;../Contrast.cs;../ExportProgress.cs;../Flight.cs;../CameraLog.cs;../CameraOverlay.cs;../FollowCamera.cs;../FollowCurve.cs;../FollowPan.cs;../FollowTrack.cs;../Motion.cs;../MapStyle.cs;../AttributionStyle.cs;../MapView.cs;../Coverage.cs;../OsmCoverage.cs;../Tianditu.cs;../MapDiskCache.cs;../MapCredit.cs"/>
+    <Using Include="System.Drawing" />
+  </ItemGroup>
+</Project>

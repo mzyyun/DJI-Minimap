@@ -2,105 +2,17 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Globalization;
 using System.Net;
-using System.Security.Cryptography;
-using System.Text;
 
 namespace DjiMinimap;
 
-internal enum MapSource { Auto, Amap, Osm, Grid }
-internal readonly record struct MapProgress(string Stage, int Completed = 0, int Total = 0);
-
-internal sealed class MapView
-{
-    public const int Size = 512;
-    public const float Radius = 246;
-    private readonly (double X, double Y)[] world;
-    public double RouteScale { get; }
-    public double PixelsPerMeter { get; }
-    public bool Following { get; }
-    public double X { get; }
-    public double Y { get; }
-    public int Zoom { get; }
-    public double Scale { get; }
-    public double RasterScale => RouteScale / Scale;
-    public double OverviewNativeSize => Size / RasterScale;
-    public string RasterScaleNote => RasterScale >= 1.1 ? $"底图放大 {RasterScale:0.0} 倍" : "";
-
-    public MapView(Flight flight, CoordinateSystem input, MapSource source, int diameterMeters = 0, int zoomReduction = 0, MapShape overviewShape = MapShape.Circle)
-    {
-        Following = diameterMeters > 0;
-        var output = source switch
-        {
-            MapSource.Amap => CoordinateSystem.Gcj02,
-            MapSource.Osm => CoordinateSystem.Wgs84,
-            _ => input
-        };
-        world = ProjectFlight(flight, input, output);
-        double minX = world.Min(p => p.X);
-        double maxX = world.Max(p => p.X);
-        double minY = world.Min(p => p.Y);
-        double maxY = world.Max(p => p.Y);
-        X = (minX + maxX) / 2;
-        Y = (minY + maxY) / 2;
-        double latitude = Geo.Unproject(X, Y).Lat;
-        double groundCircumference = 40075016.686 * Math.Cos(latitude * Math.PI / 180);
-        double fitScale;
-        if (Following)
-        {
-            fitScale = 2 * Radius * groundCircumference / diameterMeters;
-        }
-        else if (overviewShape == MapShape.Circle)
-        {
-            double radius = world.Max(p => Math.Sqrt(Math.Pow(p.X - X, 2) + Math.Pow(p.Y - Y, 2)));
-            fitScale = 178 / Math.Max(radius, 1e-10);
-        }
-        else
-        {
-            var bounds = MapStyle.BoundsFor(overviewShape);
-            const int margin = 32;
-            fitScale = Math.Min((bounds.Width - 2 * margin) / Math.Max(maxX - minX, 2e-10),
-                (bounds.Height - 2 * margin) / Math.Max(maxY - minY, 2e-10));
-        }
-        // The Amap static endpoint at scale=1 renders twice the pixel density
-        // of OSM at the same numeric zoom. Keep request and route scales paired.
-        int pixelsAtZoomZero = source == MapSource.Amap ? 512 : 256;
-        double zoom = Math.Log2(fitScale / pixelsAtZoomZero);
-        Zoom = Math.Clamp((int)Math.Ceiling(zoom) - zoomReduction,
-            !Following && source == MapSource.Osm ? 0 : 1, source == MapSource.Amap ? 17 : 19);
-        Scale = pixelsAtZoomZero * Math.Pow(2, Zoom);
-        // Avoid magnifying a stationary or very short overview to a handful of raster pixels.
-        RouteScale = Following ? fitScale : Math.Min(fitScale, Scale);
-        PixelsPerMeter = RouteScale / groundCircumference;
-    }
-
-    public PointF[] Route() => world.Select(p =>
-        new PointF((float)((p.X - X) * RouteScale + Size / 2),
-            (float)((p.Y - Y) * RouteScale + Size / 2))).ToArray();
-
-    public IEnumerable<(double X, double Y)> NativeRoute() => world.Select(p => (p.X * Scale, p.Y * Scale));
-
-    private static (double X, double Y)[] ProjectFlight(Flight flight, CoordinateSystem input, CoordinateSystem output)
-    {
-        var result = new (double X, double Y)[flight.Samples.Length];
-        for (int i = 0; i < result.Length; i++)
-        {
-            var s = flight.Samples[i];
-            var (lon, lat) = Geo.Convert(s.Lon, s.Lat, input, output);
-            var (x, y) = Geo.Project(lon, lat);
-            if (i > 0) x += Math.Round(result[i - 1].X - x);
-            result[i] = (x, y);
-        }
-        return result;
-    }
-}
-
 internal sealed record MapPatch(Bitmap Image, RectangleF Bounds);
-internal sealed record MapResult(MapView View, Bitmap? Image, MapSource Source, string Note, MapPatch? FollowMap = null, string ExtraAttribution = "", OsmLiveTiles? LiveTiles = null) : IDisposable
+internal sealed record MapResult(MapView View, Bitmap? Image, MapSource Source, string Note, MapPatch? FollowMap = null, string ExtraAttribution = "", OsmLiveTiles? LiveTiles = null, MapPatch? WideMap = null) : IDisposable
 {
     public MapResult Copy(bool captureLive = true) => this with
     {
         Image = Image is null ? null : new Bitmap(Image),
         FollowMap = FollowMap is { } patch ? patch with { Image = new Bitmap(patch.Image) } : captureLive ? LiveTiles?.Snapshot() : null,
+        WideMap = WideMap is { } wide ? wide with { Image = new Bitmap(wide.Image) } : null,
         LiveTiles = null
     };
 
@@ -109,6 +21,7 @@ internal sealed record MapResult(MapView View, Bitmap? Image, MapSource Source, 
         Image?.Dispose();
         FollowMap?.Image.Dispose();
         LiveTiles?.Dispose();
+        WideMap?.Image.Dispose();
     }
 }
 
@@ -122,7 +35,7 @@ internal static partial class Maps
     public static MapResult Grid(Flight flight, CoordinateSystem input, string note = "离线网格", int diameter = 0, MapShape overviewShape = MapShape.Circle) =>
         new(new MapView(flight, input, MapSource.Grid, diameter, overviewShape: overviewShape), null, MapSource.Grid, note);
 
-    public static async Task<MapResult> Load(Flight flight, MapSource mode, CoordinateSystem input, string key, OsmTileSource tileSource, MapShape overviewShape, IProgress<MapProgress> progress, CancellationToken ct)
+    public static async Task<MapResult> Load(Flight flight, MapSource mode, CoordinateSystem input, string key, OsmTileSource tileSource, MapShape overviewShape, IProgress<MapProgress> progress, CancellationToken ct, int detail = 0)
     {
         var notes = new List<string>();
         if (mode is MapSource.Auto or MapSource.Amap)
@@ -132,7 +45,9 @@ internal static partial class Maps
             {
                 try
                 {
-                    var view = new MapView(flight, input, MapSource.Amap, overviewShape: overviewShape);
+                    var view = new MapView(flight, input, MapSource.Amap, overviewShape: overviewShape, detail: detail);
+                    if (view.OverviewNativeSize > 1024 && view.Zoom > 1)
+                        view = new MapView(flight, input, MapSource.Amap, zoomReduction: 1, overviewShape: overviewShape, detail: detail);
                     if (view.OverviewNativeSize > 1024)
                         throw new AmapException("全程范围超出高德静态图覆盖");
                     int side = Math.Max(64, 2 * (int)Math.Ceiling(view.OverviewNativeSize / 2));
@@ -165,7 +80,7 @@ internal static partial class Maps
         {
             try
             {
-                var view = new MapView(flight, input, MapSource.Osm, overviewShape: overviewShape);
+                var view = new MapView(flight, input, MapSource.Osm, overviewShape: overviewShape, detail: detail);
                 var image = await LoadOsm(view, tileSource, progress, ct).ConfigureAwait(false);
                 notes.Add(tileSource.Name);
                 return new(view, image, MapSource.Osm, string.Join(" → ", notes), ExtraAttribution: tileSource.Attribution);
@@ -186,14 +101,14 @@ internal static partial class Maps
 
     private static double Wrap(double x) => x - Math.Floor(x);
 
-    private static async Task<byte[]> FetchAmapBytes(string url, CancellationToken ct)
+    private static async Task<(byte[] Bytes, DateTime? Expiry)> FetchAmapBytes(string url, CancellationToken ct)
     {
         using var reply = await Http.GetAsync(url, ct).ConfigureAwait(false);
         var bytes = await reply.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
         if (AmapException.FromResponse(bytes) is { } error) throw error;
         if (!reply.IsSuccessStatusCode)
             throw new AmapException($"高德 HTTP {(int)reply.StatusCode}");
-        return bytes;
+        return (bytes, MapDiskCache.Expiry(reply, DateTime.UtcNow, 30));
     }
 
     private static Bitmap Decode(byte[] bytes)
@@ -264,60 +179,41 @@ internal static partial class Maps
         }
     }
 
-    private static string TileCachePath(string url)
-    {
-        string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "DJI-Minimap", "osm");
-        string name = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(url)));
-        return Path.Combine(folder, name + ".png");
-    }
+    private static string TileCachePath(string url) => MapDiskCache.PathFor("osm", url);
 
-    private static async Task<byte[]?> TryReadTileCache(string path, CancellationToken ct)
-    {
-        try
-        {
-            if (File.GetLastWriteTimeUtc(path) > DateTime.UtcNow)
-                return await File.ReadAllBytesAsync(path, ct).ConfigureAwait(false);
-        }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
-        return null;
-    }
+    private static Task<byte[]?> TryReadTileCache(string path, CancellationToken ct) => MapDiskCache.Read(path, ct);
 
     private static async Task<byte[]> ReadTile(string url, CancellationToken ct, bool publicTiles)
     {
         string path = TileCachePath(url);
-        string folder = Path.GetDirectoryName(path)!;
-        if (await TryReadTileCache(path, ct).ConfigureAwait(false) is { } cached)
+        if (await TryReadTileCache(path, ct).ConfigureAwait(false) is { } cached &&
+            DecodeCached(cached, new Size(256, 256)) is { } cachedImage)
+        {
+            cachedImage.Dispose();
             return cached;
-
+        }
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
         request.Headers.UserAgent.ParseAdd("DJI-Minimap/1.0 (interactive desktop flight map)");
         using var reply = await Http.SendAsync(request, ct).ConfigureAwait(false);
         reply.EnsureSuccessStatusCode();
         var bytes = await reply.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
-        var cache = reply.Headers.CacheControl;
-        if (cache?.NoStore != true && cache?.NoCache != true &&
-            (publicTiles || cache?.MaxAge is not null || reply.Content.Headers.Expires is not null))
-        {
-            try
-            {
-                Directory.CreateDirectory(folder);
-                string temp = path + "." + Guid.NewGuid().ToString("N");
-                try
-                {
-                    await File.WriteAllBytesAsync(temp, bytes, ct).ConfigureAwait(false);
-                    var expiry = cache?.MaxAge is { } maxAge
-                        ? DateTime.UtcNow + maxAge - (reply.Headers.Age ?? TimeSpan.Zero)
-                        : reply.Content.Headers.Expires?.UtcDateTime ?? DateTime.UtcNow.AddDays(7);
-                    File.SetLastWriteTimeUtc(temp, expiry);
-                    File.Move(temp, path, true);
-                }
-                finally { File.Delete(temp); }
-            }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
-        }
+        using var image = Decode(bytes);
+        if (image.Size != new Size(256, 256)) throw new InvalidDataException("瓦片尺寸应为 256 × 256 像素。");
+        await MapDiskCache.Write(path, bytes, MapDiskCache.Expiry(reply, DateTime.UtcNow, publicTiles ? 7 : 30), ct)
+            .ConfigureAwait(false);
         return bytes;
+    }
+
+    private static Bitmap? DecodeCached(byte[] bytes, Size size)
+    {
+        try
+        {
+            var image = Decode(bytes);
+            if (image.Size == size) return image;
+            image.Dispose();
+        }
+        catch (ArgumentException) { }
+        catch (System.Runtime.InteropServices.ExternalException) { }
+        return null;
     }
 }

@@ -5,11 +5,12 @@ namespace DjiMinimap;
 internal static class OsmCoverage
 {
     public static (MapView View, HashSet<(int X, int Y)> Tiles, bool Reduced) Plan(
-        Flight flight, CoordinateSystem input, int diameter, float coverageRadius = MapView.Radius)
+        Flight flight, CoordinateSystem input, int diameter, float coverageRadius = MapView.Radius,
+        MapSource source = MapSource.Osm, int detail = 0)
     {
         for (int reduction = 0; ; reduction++)
         {
-            var view = new MapView(flight, input, MapSource.Osm, diameter, reduction);
+            var view = new MapView(flight, input, source, diameter, reduction, detail: detail);
             var tiles = TryPlan(view, coverageRadius);
             if (tiles is { Count: > 0 }) return (view, tiles, reduction > 0);
             if (view.Zoom == 1)

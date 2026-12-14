@@ -8,7 +8,11 @@ internal readonly record struct MapStyle(MapShape Shape, float BorderWidth, Colo
 {
     public static readonly Color DefaultBorderColor = Color.FromArgb(228, 114, 177, 187);
 
+    public AttributionStyle Attribution { get; init; } = AttributionStyle.Default;
     public RectangleF Bounds => BoundsFor(Shape);
+
+    // Keep the same gutter on each side, including the outer half of the 12 px maximum border.
+    public static RectangleF PaddedBounds(RectangleF bounds) => RectangleF.Inflate(bounds, 10, 10);
 
     public static RectangleF BoundsFor(MapShape shape) => shape switch
     {

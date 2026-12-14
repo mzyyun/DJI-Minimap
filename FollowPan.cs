@@ -7,7 +7,7 @@ internal sealed class FollowPan(PointF[] route, MapStyle style)
     private const float EdgeMargin = 24;
     private readonly PointF[] outline = Hull(route);
 
-    public PointF Move(PointF previous, PointF desired, float rotation, double maxStep = double.PositiveInfinity)
+    public PointF Move(PointF previous, PointF desired, float rotation, double maxStep = double.PositiveInfinity, float scale = 1)
     {
         double dx = desired.X - previous.X, dy = desired.Y - previous.Y;
         double distance = Math.Sqrt(dx * dx + dy * dy);
@@ -19,15 +19,15 @@ internal sealed class FollowPan(PointF[] route, MapStyle style)
             limit = Math.Max(limit, (point.X - previous.X) * x + (point.Y - previous.Y) * y);
         var direction = Rotate(new((float)x, (float)y), rotation);
         double reach = style.Shape == MapShape.Circle ? style.ShortRadius
-            : Math.Abs(direction.X) * style.Bounds.Width / 2 + Math.Abs(direction.Y) * style.Bounds.Height / 2;
-        double step = Math.Clamp(limit - reach + EdgeMargin, 0, Math.Min(distance, maxStep));
+            : Math.Min(style.Bounds.Width / (2 * Math.Abs(direction.X)),
+                style.Bounds.Height / (2 * Math.Abs(direction.Y)));
+        double step = Math.Clamp(limit - (reach - EdgeMargin) / scale, 0, Math.Min(distance, maxStep));
         return step >= distance ? desired : new((float)(previous.X + x * step), (float)(previous.Y + y * step));
     }
 
-    public bool ContainsAircraft(PointF aircraft, PointF center, float rotation)
+    internal static bool ContainsOffset(MapStyle style, PointF offset)
     {
         const float arrowRadius = 15; // The drawn arrow, including its outline.
-        var offset = Rotate(new(aircraft.X - center.X, aircraft.Y - center.Y), rotation);
         if (style.Shape != MapShape.Circle)
             return Math.Abs(offset.X) <= style.Bounds.Width / 2 - arrowRadius &&
                 Math.Abs(offset.Y) <= style.Bounds.Height / 2 - arrowRadius;
