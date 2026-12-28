@@ -2,6 +2,14 @@
 
 将 DJI 航拍视频的 SRT GPS 数据转换成游戏风格的小地图。导出带透明背景的素材后，可在 Premiere Pro 等剪辑软件中叠加到原片上，自由调整位置和大小。
 
+## 效果展示
+
+[在哔哩哔哩观看 DJI 航迹小地图效果演示](https://www.bilibili.com/video/BV1w3yNzjE3t/)
+
+## 下载发行版
+
+前往 [GitHub Releases](https://github.com/mzyyun/DJI-Minimap/releases) 下载 Windows x64 便携版。请按发行说明选择完整包或更新包。更新包需要覆盖到现有完整便携版目录，保留原有运行库和 ffmpeg 文件夹。
+
 ## 2.1 工作区
 
 预览和时间轴常驻。双击预览或按 `Ctrl+B` 收起属性面板，按 `Ctrl+K` 查找命令和属性。状态栏分别显示底图和导出任务，可直接取消。工作区可跟随系统或选择深浅主题，点击顶部的「保存配置」保留主题选择。
