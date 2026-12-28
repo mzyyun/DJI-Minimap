@@ -8,6 +8,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AssemblyName>DJI-Minimap</AssemblyName>
+    <Copyright>Copyright © 2026 墨染辉夜 (mzyyun.com)</Copyright>
     <ApplicationIcon>Minimap.ico</ApplicationIcon>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
   </PropertyGroup>
