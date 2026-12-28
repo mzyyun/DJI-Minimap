@@ -51,6 +51,8 @@ DJI-Minimap 原创代码、界面与项目素材版权归墨染辉夜所有。Co
 
 仓库中第三方组件及其代码、素材保留原作者版权与随附许可证，详见 `GODOT-LICENSE.txt`、`MAPLIBRE-LICENSE.txt` 和 `OPENLAYERS-LICENSE.txt`。本声明不改变第三方许可条款。
 
+本项目原创部分目前未采用开源许可证。仓库公开供浏览及 GitHub 平台内 Fork；除 GitHub 服务条款允许的范围外，不授予复制、修改、再发布或商业使用许可。如需项目级使用授权，请联系作者另行协商。第三方部分按各自许可证执行。
+
 ## 从源码构建
 
 项目使用 C#、.NET 10 和 WinForms。安装 .NET 10 SDK，在仓库根目录运行以下命令生成 Windows x64 自包含版本。
