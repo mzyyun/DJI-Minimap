@@ -45,6 +45,12 @@
 
 [完整使用说明](使用说明.txt)
 
+## 版权与第三方声明
+
+DJI-Minimap 原创代码、界面与项目素材版权归墨染辉夜所有。Copyright © 2026 [mzyyun.com](https://mzyyun.com/)。
+
+仓库中第三方组件及其代码、素材保留原作者版权与随附许可证，详见 `GODOT-LICENSE.txt`、`MAPLIBRE-LICENSE.txt` 和 `OPENLAYERS-LICENSE.txt`。本声明不改变第三方许可条款。
+
 ## 从源码构建
 
 项目使用 C#、.NET 10 和 WinForms。安装 .NET 10 SDK，在仓库根目录运行以下命令生成 Windows x64 自包含版本。
